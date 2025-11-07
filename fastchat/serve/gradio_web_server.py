@@ -11,10 +11,41 @@ import os
 import random
 import time
 import uuid
-from typing import List, Dict
+from typing import List, Dict, Tuple
 
 import gradio as gr
 import requests
+
+# 导入文档处理相关库
+try:
+    import PyPDF2
+    from docx import Document
+    import markdown
+    DOCUMENT_PROCESSING_AVAILABLE = True
+except ImportError as e:
+    print(f"Document processing unavailable: {e}")
+    DOCUMENT_PROCESSING_AVAILABLE = False
+
+# 添加性能监控相关导入
+try:
+    import psutil
+    import pandas as pd
+    from plotly import graph_objects as go
+    PERFORMANCE_MONITOR_AVAILABLE = True
+except ImportError as e:
+    print(f"Performance monitor unavailable: {e}")
+    PERFORMANCE_MONITOR_AVAILABLE = False
+
+# 全局变量存储历史任务记录
+history_records = []
+
+# 性能监控数据
+performance_data = {
+    'cpu': [],
+    'memory': [],
+    'disk': [],
+    'timestamp': []
+}
 
 from fastchat.constants import (
     LOGDIR,
@@ -129,6 +160,13 @@ class State:
         if "browsing" in model_name:
             self.regen_support = False
         self.init_system_prompt(self.conv, is_vision)
+        
+        # 自定义系统提示词和用户身份
+        self.custom_system_prompt = None
+        self.custom_user_identity = None
+        
+        # 存储上传的文档内容
+        self.documents = []
 
     def update_ans_models(self, ans: str) -> None:
         self.ans_models.append(ans)
@@ -148,6 +186,11 @@ class State:
 
         current_date_v3 = datetime.datetime.now().strftime("%B %Y")
         system_prompt = system_prompt.replace("{{currentDateTimev3}}", current_date_v3)
+        
+        # 如果有自定义系统提示词，使用自定义的
+        if self.custom_system_prompt:
+            system_prompt = self.custom_system_prompt
+            
         conv.set_system_message(system_prompt)
 
     def to_gradio_chatbot(self):
@@ -352,16 +395,136 @@ def get_ip(request: gr.Request):
     return ip
 
 
-def add_text(state, model_selector, text, request: gr.Request):
+def read_file_content(file_path):
+    """读取不同类型文件的内容"""
+    if not DOCUMENT_PROCESSING_AVAILABLE:
+        return "文档处理功能不可用，请安装必要的依赖库: python-docx, PyPDF2, markdown"
+        
+    file_ext = os.path.splitext(file_path)[1].lower()
+    content = ""
+    
+    try:
+        if file_ext == ".txt":
+            with open(file_path, "r", encoding="utf-8") as f:
+                content = f.read()
+        elif file_ext == ".pdf":
+            with open(file_path, "rb") as f:
+                pdf_reader = PyPDF2.PdfReader(f)
+                for page in pdf_reader.pages:
+                    content += page.extract_text() or ""
+        elif file_ext == ".docx":
+            doc = Document(file_path)
+            for para in doc.paragraphs:
+                content += para.text + "\n"
+        elif file_ext == ".md":
+            with open(file_path, "r", encoding="utf-8") as f:
+                md_content = f.read()
+                # 将markdown转换为纯文本
+                html = markdown.markdown(md_content)
+                # 简单的HTML转纯文本
+                from html.parser import HTMLParser
+                
+                class PlainTextParser(HTMLParser):
+                    def __init__(self):
+                        super().__init__()
+                        self.text = []
+                    
+                    def handle_data(self, data):
+                        self.text.append(data)
+                    
+                    def get_text(self):
+                        return "".join(self.text)
+                
+                parser = PlainTextParser()
+                parser.feed(html)
+                content = parser.get_text()
+        else:
+            content = f"不支持的文件类型: {file_ext}"
+    except Exception as e:
+        content = f"读取文件失败: {e}"
+    
+    return content
+
+
+def process_uploaded_files(state, files, request: gr.Request):
+    """处理上传的文件"""
+    ip = get_ip(request)
+    logger.info(f"process_uploaded_files. ip: {ip}. files: {[f.name for f in files]}")
+    
+    if state is None:
+        return None, "请先选择一个模型"
+        
+    if not files:
+        return state, "未上传任何文件"
+        
+    for file in files:
+        # 读取文件内容
+        content = read_file_content(file.name)
+        
+        # 存储文档信息
+        state.documents.append({
+            "filename": file.name,
+            "content": content[:10000]  # 限制最大内容长度，避免过大
+        })
+    
+    return state, f"成功上传 {len(files)} 个文件"
+
+
+def clear_documents(state, request: gr.Request):
+    """清除已上传的文档"""
+    ip = get_ip(request)
+    logger.info(f"clear_documents. ip: {ip}")
+    
+    if state is None:
+        return None, ""
+        
+    state.documents = []
+    return state, "已清除所有文档"
+
+
+def add_text(state, model_selector, text, system_prompt, user_identity, request: gr.Request):
     ip = get_ip(request)
     logger.info(f"add_text. ip: {ip}. len: {len(text)}")
 
     if state is None:
         state = State(model_selector)
+    
+    # 更新自定义系统提示词和用户身份
+    if system_prompt:
+        state.custom_system_prompt = system_prompt
+    if user_identity:
+        state.custom_user_identity = user_identity
+    
+    # 重新初始化系统提示词
+    state.init_system_prompt(state.conv, state.is_vision)
+    
+    # 更新用户角色名称
+    if state.custom_user_identity and len(state.conv.roles) > 0:
+        state.conv.roles[0] = state.custom_user_identity
 
     if len(text) <= 0:
         state.skip_next = True
         return (state, state.to_gradio_chatbot(), "", None) + (no_change_btn,) * 5
+
+    # 如果有上传的文档，将文档内容添加到提示中
+    if state.documents:
+        doc_content = "\n\n参考文档:\n"
+        for doc in state.documents:
+            doc_content += f"\n{doc['filename']}:\n{doc['content']}\n"
+        
+        # 限制总提示长度
+        max_prompt_len = INPUT_CHAR_LEN_LIMIT * 2  # 适当增加限制
+        if len(text) + len(doc_content) > max_prompt_len:
+            # 如果超过限制，只保留最新的文档
+            remaining_len = max_prompt_len - len(text)
+            doc_content = "\n\n参考文档:\n"
+            for doc in reversed(state.documents):
+                if len(doc_content) + len(doc['filename']) + len(doc['content']) + 5 < remaining_len:
+                    doc_content = f"\n{doc['filename']}:\n{doc['content']}\n" + doc_content
+                else:
+                    break
+        
+        text = doc_content + "\n\n用户问题: " + text
 
     all_conv_text = state.conv.get_prompt()
     all_conv_text = all_conv_text[-2000:] + "\nuser: " + text
@@ -395,6 +558,10 @@ def model_worker_stream_iter(
     top_p,
     max_new_tokens,
     images,
+    top_k=50,
+    presence_penalty=0.0,
+    frequency_penalty=0.0,
+    stop_sequences=None,
 ):
     # Make requests
     gen_params = {
@@ -408,6 +575,16 @@ def model_worker_stream_iter(
         "stop_token_ids": conv.stop_token_ids,
         "echo": False,
     }
+    
+    # 添加高级参数
+    if top_k is not None:
+        gen_params["top_k"] = top_k
+    if presence_penalty is not None:
+        gen_params["presence_penalty"] = presence_penalty
+    if frequency_penalty is not None:
+        gen_params["frequency_penalty"] = frequency_penalty
+    if stop_sequences:
+        gen_params["stop"] = list(set(conv.stop_str + stop_sequences.split(',')))
 
     logger.info(f"==== request ====\n{gen_params}")
 
@@ -441,6 +618,73 @@ def is_limit_reached(model_name, ip):
         return None
 
 
+def record_history(state, temperature, top_p, max_new_tokens, start_time, end_time, status, output_len):
+    """记录历史推理任务"""
+    record = {
+        'id': uuid.uuid4().hex,
+        'model': state.model_name,
+        'temperature': temperature,
+        'top_p': top_p,
+        'max_new_tokens': max_new_tokens,
+        'start_time': start_time.strftime('%Y-%m-%d %H:%M:%S'),
+        'end_time': end_time.strftime('%Y-%m-%d %H:%M:%S'),
+        'duration': round((end_time - start_time).total_seconds(), 2),
+        'status': status,
+        'output_length': output_len
+    }
+    history_records.append(record)
+    # 限制历史记录数量
+    if len(history_records) > 100:
+        history_records.pop(0)
+
+
+def update_performance_data():
+    """更新性能监控数据"""
+    if not PERFORMANCE_MONITOR_AVAILABLE:
+        return
+    
+    cpu_percent = psutil.cpu_percent(interval=0.1)
+    memory = psutil.virtual_memory()
+    disk = psutil.disk_usage('/')
+    timestamp = datetime.datetime.now()
+    
+    performance_data['cpu'].append(cpu_percent)
+    performance_data['memory'].append(memory.percent)
+    performance_data['disk'].append(disk.percent)
+    performance_data['timestamp'].append(timestamp)
+    
+    # 限制数据点数量
+    if len(performance_data['cpu']) > 60:
+        for key in performance_data:
+            performance_data[key].pop(0)
+
+
+def get_performance_figures() -> Tuple[go.Figure, go.Figure, go.Figure]:
+    """获取性能监控图表"""
+    if not PERFORMANCE_MONITOR_AVAILABLE or not performance_data['timestamp']:
+        # 创建空图表
+        empty_fig = go.Figure()
+        empty_fig.update_layout(title='性能监控不可用', xaxis_title='时间', yaxis_title='百分比')
+        return empty_fig, empty_fig, empty_fig
+    
+    # CPU使用率图表
+    cpu_fig = go.Figure()
+    cpu_fig.add_trace(go.Scatter(x=performance_data['timestamp'], y=performance_data['cpu'], name='CPU使用率'))
+    cpu_fig.update_layout(title='CPU使用率监控', xaxis_title='时间', yaxis_title='使用率(%)', yaxis_range=[0, 100])
+    
+    # 内存使用率图表
+    memory_fig = go.Figure()
+    memory_fig.add_trace(go.Scatter(x=performance_data['timestamp'], y=performance_data['memory'], name='内存使用率'))
+    memory_fig.update_layout(title='内存使用率监控', xaxis_title='时间', yaxis_title='使用率(%)', yaxis_range=[0, 100])
+    
+    # 磁盘使用率图表
+    disk_fig = go.Figure()
+    disk_fig.add_trace(go.Scatter(x=performance_data['timestamp'], y=performance_data['disk'], name='磁盘使用率'))
+    disk_fig.update_layout(title='磁盘使用率监控', xaxis_title='时间', yaxis_title='使用率(%)', yaxis_range=[0, 100])
+    
+    return cpu_fig, memory_fig, disk_fig
+
+
 def bot_response(
     state: State,
     temperature,
@@ -449,13 +693,26 @@ def bot_response(
     request: gr.Request,
     apply_rate_limit=True,
     use_recommended_config=False,
+    repetition_penalty=1.0,
+    top_k=50,
+    presence_penalty=0.0,
+    frequency_penalty=0.0,
+    stop_sequences=None,
 ):
     ip = get_ip(request)
     logger.info(f"bot_response. ip: {ip}")
+    start_time = datetime.datetime.now()
     start_tstamp = time.time()
     temperature = float(temperature)
     top_p = float(top_p)
     max_new_tokens = int(max_new_tokens)
+    repetition_penalty = float(repetition_penalty)
+    top_k = int(top_k)
+    presence_penalty = float(presence_penalty)
+    frequency_penalty = float(frequency_penalty)
+    
+    # 更新性能监控数据
+    update_performance_data()
 
     if state.skip_next:
         # This generate call is skipped due to invalid inputs
@@ -519,6 +776,10 @@ def bot_response(
             top_p,
             max_new_tokens,
             images,
+            top_k=top_k,
+            presence_penalty=presence_penalty,
+            frequency_penalty=frequency_penalty,
+            stop_sequences=stop_sequences,
         )
     else:
         # Remove system prompt for API-based models unless specified
@@ -590,6 +851,7 @@ def bot_response(
         conv.update_last_message(output)
         yield (state, state.to_gradio_chatbot()) + (enable_btn,) * 5
     except requests.exceptions.RequestException as e:
+        finish_time = datetime.datetime.now()
         conv.update_last_message(
             f"{SERVER_ERROR_MSG}\n\n"
             f"(error_code: {ErrorCode.GRADIO_REQUEST_ERROR}, {e})"
@@ -601,8 +863,11 @@ def bot_response(
             enable_btn,
             enable_btn,
         )
+        # 记录失败的任务
+        record_history(state, temperature, top_p, max_new_tokens, start_time, finish_time, f'失败: {e}', 0)
         return
     except Exception as e:
+        finish_time = datetime.datetime.now()
         conv.update_last_message(
             f"{SERVER_ERROR_MSG}\n\n"
             f"(error_code: {ErrorCode.GRADIO_STREAM_UNKNOWN_ERROR}, {e})"
@@ -614,10 +879,19 @@ def bot_response(
             enable_btn,
             enable_btn,
         )
+        # 记录失败的任务
+        record_history(state, temperature, top_p, max_new_tokens, start_time, finish_time, f'失败: {e}', 0)
         return
 
+    finish_time = datetime.datetime.now()
     finish_tstamp = time.time()
     logger.info(f"{output}")
+    
+    # 记录历史任务
+    record_history(state, temperature, top_p, max_new_tokens, start_time, finish_time, '成功', len(output))
+    
+    # 更新性能监控数据
+    update_performance_data()
 
     conv.save_new_images(
         has_csam_images=state.has_csam_image, use_remote_storage=use_remote_storage
@@ -884,6 +1158,260 @@ We also thank [UC Berkeley SkyLab](https://sky.cs.berkeley.edu/), [Kaggle](https
     gr.Markdown(about_markdown, elem_id="about_markdown")
 
 
+def build_parameter_panel():
+    """构建参数可视化配置面板"""
+    with gr.Accordion("参数配置", open=True) as parameter_panel:
+        with gr.Row():
+            with gr.Column(scale=2):
+                temperature = gr.Slider(
+                    minimum=0.0,
+                    maximum=1.0,
+                    value=0.7,
+                    step=0.1,
+                    interactive=True,
+                    label="Temperature",
+                    info="控制输出的随机性，值越高越随机"
+                )
+                top_p = gr.Slider(
+                    minimum=0.0,
+                    maximum=1.0,
+                    value=1.0,
+                    step=0.1,
+                    interactive=True,
+                    label="Top P",
+                    info="核采样参数，控制生成文本的多样性"
+                )
+            with gr.Column(scale=1):
+                max_output_tokens = gr.Slider(
+                    minimum=16,
+                    maximum=2048,
+                    value=1024,
+                    step=64,
+                    interactive=True,
+                    label="Max output tokens",
+                    info="生成文本的最大长度"
+                )
+                repetition_penalty = gr.Slider(
+                    minimum=0.0,
+                    maximum=2.0,
+                    value=1.0,
+                    step=0.1,
+                    interactive=True,
+                    label="Repetition penalty",
+                    info="控制重复生成的惩罚力度"
+                )
+        
+        # 添加更多高级参数
+        with gr.Row():
+            with gr.Column():
+                top_k = gr.Slider(
+                    minimum=0,
+                    maximum=100,
+                    value=50,
+                    step=5,
+                    interactive=True,
+                    label="Top K",
+                    info="采样时考虑的前K个最可能的标记"
+                )
+                presence_penalty = gr.Slider(
+                    minimum=-2.0,
+                    maximum=2.0,
+                    value=0.0,
+                    step=0.1,
+                    interactive=True,
+                    label="Presence penalty",
+                    info="增加新主题的出现概率"
+                )
+            with gr.Column():
+                frequency_penalty = gr.Slider(
+                    minimum=-2.0,
+                    maximum=2.0,
+                    value=0.0,
+                    step=0.1,
+                    interactive=True,
+                    label="Frequency penalty",
+                    info="降低重复标记的出现概率"
+                )
+                stop_sequences = gr.Textbox(
+                    value="",
+                    interactive=True,
+                    label="Stop sequences",
+                    info="逗号分隔的停止序列，生成到这些序列时停止"
+                )
+        
+        # 添加自定义系统提示词和用户身份
+        with gr.Row():
+            with gr.Column(scale=3):
+                system_prompt = gr.Textbox(
+                    value="",
+                    interactive=True,
+                    label="自定义系统提示词",
+                    info="输入自定义的系统提示词，为空则使用默认提示词",
+                    lines=3
+                )
+            with gr.Column(scale=1):
+                user_identity = gr.Textbox(
+                    value="用户",
+                    interactive=True,
+                    label="自定义用户身份",
+                    info="输入自定义的用户身份名称"
+                )
+    
+    return (
+        temperature, top_p, max_output_tokens, repetition_penalty,
+        top_k, presence_penalty, frequency_penalty, stop_sequences,
+        system_prompt, user_identity
+    )
+
+
+def build_history_table():
+    """构建历史推理任务记录表格"""
+    with gr.Accordion("历史任务记录", open=False) as history_panel:
+        history_table = gr.Dataframe(
+            headers=['ID', '模型', '温度', 'Top P', '最大 tokens', '开始时间', '结束时间', '持续时间(秒)', '状态', '输出长度'],
+            datatype=['str', 'str', 'number', 'number', 'number', 'str', 'str', 'number', 'str', 'number'],
+            elem_id="history_table",
+            height=300,
+            interactive=False
+        )
+        
+        def update_history_table():
+            if not history_records:
+                return pd.DataFrame()
+                
+            df = pd.DataFrame(history_records)
+            df = df.rename(columns={
+                'id': 'ID',
+                'model': '模型',
+                'temperature': '温度',
+                'top_p': 'Top P',
+                'max_new_tokens': '最大 tokens',
+                'start_time': '开始时间',
+                'end_time': '结束时间',
+                'duration': '持续时间(秒)',
+                'status': '状态',
+                'output_length': '输出长度'
+            })
+            return df
+        
+        # 定时更新历史记录
+        gr.Timer(interval=5).tick(update_history_table, outputs=history_table)
+    
+    return history_table
+
+
+def build_performance_dashboard():
+    """构建电脑性能监控仪表盘"""
+    with gr.Accordion("性能监控", open=False) as performance_panel:
+        with gr.Row():
+            cpu_plot = gr.Plot(elem_id="cpu_plot", label="CPU使用率")
+            memory_plot = gr.Plot(elem_id="memory_plot", label="内存使用率")
+        with gr.Row():
+            disk_plot = gr.Plot(elem_id="disk_plot", label="磁盘使用率")
+            
+        def update_performance_plots():
+            cpu_fig, memory_fig, disk_fig = get_performance_figures()
+            return cpu_fig, memory_fig, disk_fig
+            
+        # 定时更新性能图表
+        gr.Timer(interval=1).tick(update_performance_plots, outputs=[cpu_plot, memory_plot, disk_plot])
+    
+    return cpu_plot, memory_plot, disk_plot
+
+
+def build_debug_console():
+    """构建应用调试控制台，展示日志信息"""
+    with gr.Accordion("调试控制台", open=False) as debug_panel:
+        # 创建日志显示文本框
+        log_text = gr.Textbox(
+            value="",
+            interactive=False,
+            label="实时日志",
+            lines=10,
+            elem_id="debug_log"
+        )
+        
+        # 日志级别选择器
+        log_level = gr.Dropdown(
+            choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
+            value="INFO",
+            interactive=True,
+            label="日志级别",
+            info="选择要显示的最低日志级别"
+        )
+        
+        # 清空日志按钮
+        clear_log_btn = gr.Button(value="清空日志", interactive=True)
+        
+        # 日志文件路径显示
+        log_file_path = gr.Textbox(
+            value=os.path.join(LOGDIR, "gradio_web_server.log"),
+            interactive=False,
+            label="日志文件路径"
+        )
+        
+        # 读取日志文件的函数
+        def read_log_file(level):
+            log_path = os.path.join(LOGDIR, "gradio_web_server.log")
+            if not os.path.exists(log_path):
+                return "日志文件不存在"
+                
+            # 定义日志级别对应的优先级
+            level_priority = {
+                "DEBUG": 10,
+                "INFO": 20,
+                "WARNING": 30,
+                "ERROR": 40,
+                "CRITICAL": 50
+            }
+            
+            selected_priority = level_priority.get(level, 20)
+            
+            try:
+                with open(log_path, "r", encoding="utf-8") as f:
+                    lines = f.readlines()
+                    
+                # 过滤并显示符合级别的日志
+                filtered_lines = []
+                for line in reversed(lines):  # 从最新的日志开始显示
+                    # 简单的日志级别匹配
+                    if any(f"levelname={lvl}" in line for lvl in level_priority if level_priority[lvl] >= selected_priority):
+                        filtered_lines.append(line.strip())
+                        
+                    # 限制显示的行数，避免过多内容
+                    if len(filtered_lines) >= 100:
+                        break
+                
+                # 反转回正常顺序
+                filtered_lines.reverse()
+                
+                return "\n".join(filtered_lines)
+            except Exception as e:
+                return f"读取日志文件失败: {e}"
+        
+        # 定时更新日志
+        gr.Timer(interval=2).tick(read_log_file, inputs=[log_level], outputs=[log_text])
+        
+        # 日志级别变化时更新日志
+        log_level.change(read_log_file, inputs=[log_level], outputs=[log_text])
+        
+        # 清空日志按钮点击事件
+        def clear_logs():
+            log_path = os.path.join(LOGDIR, "gradio_web_server.log")
+            if os.path.exists(log_path):
+                try:
+                    with open(log_path, "w", encoding="utf-8") as f:
+                        f.write("")
+                    return "日志已清空"
+                except Exception as e:
+                    return f"清空日志失败: {e}"
+            return "日志文件不存在"
+            
+        clear_log_btn.click(clear_logs, outputs=[log_text])
+    
+    return debug_panel
+
+
 def build_single_model_ui(models, add_promotion_links=False):
     promotion = (
         f"""
@@ -925,7 +1453,7 @@ def build_single_model_ui(models, add_promotion_links=False):
         chatbot = gr.Chatbot(
             elem_id="chatbot",
             label="Scroll down and start chatting",
-            height=650,
+            height=500,
             show_copy_button=True,
             latex_delimiters=[
                 {"left": "$", "right": "$", "display": False},
@@ -934,13 +1462,30 @@ def build_single_model_ui(models, add_promotion_links=False):
                 {"left": r"\[", "right": r"\]", "display": True},
             ],
         )
+    
+    # 添加文档上传区域
     with gr.Row():
-        textbox = gr.Textbox(
-            show_label=False,
-            placeholder="👉 Enter your prompt and press ENTER",
-            elem_id="input_box",
-        )
-        send_btn = gr.Button(value="Send", variant="primary", scale=0)
+        with gr.Column(scale=3):
+            textbox = gr.Textbox(
+                show_label=False,
+                placeholder="👉 Enter your prompt and press ENTER",
+                elem_id="input_box",
+            )
+            send_btn = gr.Button(value="Send", variant="primary", scale=0)
+        with gr.Column(scale=1):
+            file_upload = gr.File(
+                label="上传文档",
+                file_types=[".txt", ".pdf", ".docx", ".md"],
+                multiple=True,
+                interactive=True
+            )
+            clear_docs_btn = gr.Button(value="清除文档", interactive=True)
+            doc_status = gr.Textbox(
+                value="",
+                interactive=False,
+                label="文档状态",
+                lines=1
+            )
 
     with gr.Row() as button_row:
         upvote_btn = gr.Button(value="👍  Upvote", interactive=False)
@@ -949,31 +1494,18 @@ def build_single_model_ui(models, add_promotion_links=False):
         regenerate_btn = gr.Button(value="🔄  Regenerate", interactive=False)
         clear_btn = gr.Button(value="🗑️  Clear history", interactive=False)
 
-    with gr.Accordion("Parameters", open=False) as parameter_row:
-        temperature = gr.Slider(
-            minimum=0.0,
-            maximum=1.0,
-            value=0.7,
-            step=0.1,
-            interactive=True,
-            label="Temperature",
-        )
-        top_p = gr.Slider(
-            minimum=0.0,
-            maximum=1.0,
-            value=1.0,
-            step=0.1,
-            interactive=True,
-            label="Top P",
-        )
-        max_output_tokens = gr.Slider(
-            minimum=16,
-            maximum=2048,
-            value=1024,
-            step=64,
-            interactive=True,
-            label="Max output tokens",
-        )
+    # 构建参数可视化配置面板
+    temperature, top_p, max_output_tokens, repetition_penalty, top_k, presence_penalty, frequency_penalty, stop_sequences, system_prompt, user_identity = build_parameter_panel()
+    
+    # 构建历史推理任务记录表格
+    history_table = build_history_table()
+    
+    # 构建性能监控仪表盘
+    if PERFORMANCE_MONITOR_AVAILABLE:
+        cpu_plot, memory_plot, disk_plot = build_performance_dashboard()
+    
+    # 构建调试控制台
+    debug_console = build_debug_console()
 
     if add_promotion_links:
         gr.Markdown(acknowledgment_md, elem_id="ack_markdown")
@@ -997,7 +1529,7 @@ def build_single_model_ui(models, add_promotion_links=False):
     )
     regenerate_btn.click(regenerate, state, [state, chatbot, textbox] + btn_list).then(
         bot_response,
-        [state, temperature, top_p, max_output_tokens],
+        [state, temperature, top_p, max_output_tokens, gr.Request, True, False, repetition_penalty, top_k, presence_penalty, frequency_penalty, stop_sequences],
         [state, chatbot] + btn_list,
     )
     clear_btn.click(clear_history, None, [state, chatbot, textbox] + btn_list)
@@ -1006,21 +1538,34 @@ def build_single_model_ui(models, add_promotion_links=False):
 
     textbox.submit(
         add_text,
-        [state, model_selector, textbox],
+        [state, model_selector, textbox, system_prompt, user_identity],
         [state, chatbot, textbox] + btn_list,
     ).then(
         bot_response,
-        [state, temperature, top_p, max_output_tokens],
+        [state, temperature, top_p, max_output_tokens, gr.Request, True, False, repetition_penalty, top_k, presence_penalty, frequency_penalty, stop_sequences],
         [state, chatbot] + btn_list,
     )
     send_btn.click(
         add_text,
-        [state, model_selector, textbox],
+        [state, model_selector, textbox, system_prompt, user_identity],
         [state, chatbot, textbox] + btn_list,
     ).then(
         bot_response,
-        [state, temperature, top_p, max_output_tokens],
+        [state, temperature, top_p, max_output_tokens, gr.Request, True, False, repetition_penalty, top_k, presence_penalty, frequency_penalty, stop_sequences],
         [state, chatbot] + btn_list,
+    )
+    
+    # 文档上传和清除事件
+    file_upload.change(
+        process_uploaded_files,
+        [state, file_upload, gr.Request],
+        [state, doc_status]
+    )
+    
+    clear_docs_btn.click(
+        clear_documents,
+        [state, gr.Request],
+        [state, doc_status]
     )
 
     return [state, model_selector]

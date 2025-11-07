@@ -27,6 +27,8 @@ from transformers.generation.logits_process import (
     TemperatureLogitsWarper,
     TopKLogitsWarper,
     TopPLogitsWarper,
+    PresencePenaltyLogitsProcessor,
+    FrequencyPenaltyLogitsProcessor,
 )
 
 from fastchat.conversation import get_conv_template, SeparatorStyle
@@ -43,7 +45,8 @@ from fastchat.utils import is_partial_stop, is_sentence_complete, get_context_le
 
 
 def prepare_logits_processor(
-    temperature: float, repetition_penalty: float, top_p: float, top_k: int
+    temperature: float, repetition_penalty: float, top_p: float, top_k: int,
+    presence_penalty: float = 0.0, frequency_penalty: float = 0.0
 ) -> LogitsProcessorList:
     processor_list = LogitsProcessorList()
     # TemperatureLogitsWarper doesn't accept 0.0, 1.0 makes it a no-op so we skip two cases.
@@ -55,6 +58,10 @@ def prepare_logits_processor(
         processor_list.append(TopPLogitsWarper(top_p))
     if top_k > 0:
         processor_list.append(TopKLogitsWarper(top_k))
+    if presence_penalty != 0.0:
+        processor_list.append(PresencePenaltyLogitsProcessor(presence_penalty))
+    if frequency_penalty != 0.0:
+        processor_list.append(FrequencyPenaltyLogitsProcessor(frequency_penalty))
     return processor_list
 
 
@@ -86,8 +93,12 @@ def generate_stream(
     if tokenizer.eos_token_id not in stop_token_ids:
         stop_token_ids.append(tokenizer.eos_token_id)
 
+    presence_penalty = float(params.get("presence_penalty", 0.0))
+    frequency_penalty = float(params.get("frequency_penalty", 0.0))
+    
     logits_processor = prepare_logits_processor(
-        temperature, repetition_penalty, top_p, top_k
+        temperature, repetition_penalty, top_p, top_k,
+        presence_penalty, frequency_penalty
     )
     input_ids = tokenizer(prompt).input_ids
 
